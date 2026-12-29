@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""docdiff [OLD.docx NEW.docx]: opens OLD beside NEW in ONLYOFFICE, with every difference marked as a tracked change.
+Edits to the marked copy are tracked too, and each save also writes the next version without any marks."""
+import copy, difflib, hashlib, io, os, re, subprocess, sys, tempfile, time, zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from lxml import etree
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+MARKS = {W + "tab": "\t", W + "br": "\n", W + "cr": "\n", W + "noBreakHyphen": "-"}
+APP = "onlyoffice-desktopeditors"
+
+
+def parse(data):
+    return etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True))
+
+
+def paragraphs(root):
+    return [p for p in root.iter(W + "p") if not any(a.tag == FALLBACK for a in p.iterancestors())]
+
+
+def atoms(p):
+    """`[(character, node)]` of the paragraph's own text."""
+    out = []
+    for n in p.iter(W + "t", *MARKS):
+        if next(n.iterancestors(W + "p")) is not p or n.getparent().tag != W + "r":
+            continue
+        if n.tag == W + "t":
+            out += [(c, n) for c in n.text or ""]
+        elif n.get(W + "type") in (None, "textWrapping"):
+            out.append((MARKS[n.tag], n))
+    return out
+
+
+def text(p):
+    return "".join(c for c, _ in atoms(p))
+
+
+def accept(root):
+    """Applies every tracked change, so that only the resulting document is left."""
+    for tag in ("del", "moveFrom"):
+        for n in list(root.iter(W + tag)):
+            if n.getparent().tag != W + "rPr":
+                n.getparent().remove(n)
+    for tag in ("ins", "moveTo"):
+        for n in list(root.iter(W + tag)):
+            if n.getparent().tag == W + "rPr":
+                n.getparent().remove(n)
+            else:
+                for c in list(n):
+                    n.addprevious(c)
+                n.getparent().remove(n)
+    for n in [n for n in root.iter() if isinstance(n.tag, str) and re.search(r"}(\w+Change|move(From|To)Range(Start|End))$", n.tag)]:
+        n.getparent().remove(n)
+    for n in [n for n in root.iter(W + "hyperlink") if not len(n)]:
+        n.getparent().remove(n)
+    for p in reversed(paragraphs(root)):  # a removed paragraph mark joins the paragraph to the next one
+        mark = next((m for t in ("del", "moveFrom") if (m := p.find(f"{W}pPr/{W}rPr/{W}{t}")) is not None), None)
+        if mark is None:
+            continue
+        mark.getparent().remove(mark)
+        after, rest = p.getnext(), [c for c in p if c.tag != W + "pPr"]
+        if after is not None and after.tag == W + "p":
+            at = 1 if after.find(W + "pPr") is not None else 0
+            after[at:at] = rest
+        elif rest or len(p.getparent().findall(W + "p")) < 2:
+            continue
+        p.getparent().remove(p)
+    return root
+
+
+def like(a, b):
+    """How alike two paragraphs are, 0 when they should not be paired."""
+    if a == b:
+        return 2 if a.strip() else 0.05
+    a, b = (re.findall(r"\w+", x.lower()) for x in (a, b))
+    left, shared = list(b), 0
+    for w in a:
+        if w in left:
+            left.remove(w)
+            shared += 1
+    score = 2 * shared / (len(a) + len(b) or 1)
+    return score if score > 0.35 else 0
+
+
+def pairs(a, b):
+    """`[(i, j)]` in reading order, with `None` for a paragraph on one side only."""
+    out = []
+    for op, i, i1, j, j1 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "equal":
+            out += zip(range(i, i1), range(j, j1))
+            continue
+        n, m = i1 - i, j1 - j
+        s = [[like(x, y) for y in b[j:j1]] for x in a[i:i1]]
+        best = [[0] * (m + 1) for _ in range(n + 1)]
+        for x in reversed(range(n)):
+            for y in reversed(range(m)):
+                best[x][y] = max(best[x + 1][y], best[x][y + 1], s[x][y] and s[x][y] + best[x + 1][y + 1])
+        x = y = 0
+        while x < n or y < m:
+            if x < n and y < m and s[x][y] and best[x][y] == s[x][y] + best[x + 1][y + 1]:
+                out.append((i + x, j + y))
+                x, y = x + 1, y + 1
+            elif x < n and (y == m or best[x + 1][y] >= best[x][y + 1]):
+                out.append((i + x, None))
+                x += 1
+            else:
+                out.append((None, j + y))
+                y += 1
+    return out
+
+
+def words(a, b):
+    """Word changes from `a` to `b` as `(start, end, start, end)` in characters. A lone space between two is part of them."""
+    x, y = (re.findall(r"\s|\w+|[^\w\s]", t) for t in (a, b))
+    out, i, j = [], 0, 0
+    for op, p, q, r, s in difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes():
+        n, m = sum(map(len, x[p:q])), sum(map(len, y[r:s]))
+        if op != "equal":
+            if out and i - out[-1][1] == 1 and a[out[-1][1]].isspace():
+                out[-1] = (out[-1][0], i + n, out[-1][2], j + m)
+            else:
+                out.append((i, i + n, j, j + m))
+        i, j = i + n, j + m
+    return out
+
+
+class Redline:
+    def __init__(self, author, label):
+        self.author, self.label, self.id = author, label, 9000
+        self.date = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def tag(self, kind):
+        self.id += 1
+        who = self.label if kind == "del" else self.author
+        mine = {"oouserid": who} if kind == "ins" else {}  # ONLYOFFICE: deleting your own addition removes it
+        return etree.Element(W + kind, {W + "id": str(self.id), W + "author": who, W + "date": self.date} | mine)
+
+    def mark(self, p, kind):
+        """Marks the paragraph's end as added or removed."""
+        pr = p.find(W + "pPr")
+        if pr is None:
+            pr = etree.Element(W + "pPr")
+            p.insert(0, pr)
+        r = pr.find(W + "rPr")
+        if r is None:
+            r = etree.Element(W + "rPr")
+            later = next((c for c in pr if c.tag in (W + "sectPr", W + "pPrChange")), None)
+            pr.append(r) if later is None else later.addprevious(r)
+        r.insert(0, self.tag(kind))
+
+    def removed(self, chars):
+        """The old characters, with their formatting, as one removal."""
+        out, last = self.tag("del"), None
+        for c, n in chars:
+            if n.getparent() is not last:
+                last = n.getparent()
+                run = etree.SubElement(out, W + "r")
+                if (pr := last.find(W + "rPr")) is not None:
+                    run.append(copy.deepcopy(pr))
+            if n.tag != W + "t":
+                run.append(etree.Element(n.tag))
+            elif len(run) and run[-1].tag == W + "delText":
+                run[-1].text += c
+            else:
+                t = etree.SubElement(run, W + "delText", {SPACE: "preserve"})
+                t.text = c
+        return out
+
+    def change(self, old, new):
+        """Marks in paragraph `new` what differs from `old`, either may be `None`."""
+        was, now = atoms(old) if old is not None else [], atoms(new)
+        edits = words("".join(c for c, _ in was), "".join(c for c, _ in now))
+        cuts = {x for e in edits for x in e[2:]}
+        starts = split(now, cuts)
+        for i, i1, j, j1 in reversed(edits):
+            for r in dict.fromkeys(starts[j:j1]):
+                ins = self.tag("ins")
+                r.addprevious(ins)
+                ins.append(r)
+            if i == i1:
+                continue
+            gone = self.removed(was[i:i1])
+            if j < len(starts):
+                at = starts[j]
+                at = at.getparent() if at.getparent().tag == W + "ins" else at
+                at.addprevious(gone)
+            else:
+                new.append(gone)
+
+
+def split(chars, cuts):
+    """Splits runs so that each cut falls between two runs. Returns the run of every character."""
+    runs, k = [], 0
+    while k < len(chars):
+        node = chars[k][1]
+        end = k
+        while end < len(chars) and chars[end][1] is node:
+            end += 1
+        run = node.getparent()
+        for a, b in zip(at := [k, *sorted(c for c in cuts if k < c < end)], at[1:] + [end]):
+            if a in cuts and any(c.tag != W + "rPr" for c in node.itersiblings(preceding=True)) or a > k:
+                rest = etree.Element(W + "r", run.attrib)
+                if (pr := run.find(W + "rPr")) is not None:
+                    rest.append(copy.deepcopy(pr))
+                if a > k:
+                    tail = etree.Element(W + "t", {SPACE: "preserve"})
+                    tail.text = node.text[a - start :]
+                    node.text = node.text[: a - start]
+                    node.set(SPACE, "preserve")
+                    follow = list(node.itersiblings())
+                    node = tail
+                    rest.append(tail)
+                else:
+                    follow = list(node.itersiblings())
+                    rest.append(node)
+                rest.extend(follow)
+                run.addnext(rest)
+                run = rest
+            start = a
+            runs += [run] * (b - a)
+        k = end
+    return runs
+
+
+def read(data, part="word/document.xml"):
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        return z.read(part) if part in z.namelist() else None
+    except zipfile.BadZipFile:
+        raise ValueError("not a Word document (.docx)") from None
+
+
+def repack(data, root, track):
+    """The Word file `data` with the body `root` and change tracking on or off."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as a, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as b:
+        for info in a.infolist():
+            if info.is_dir():
+                continue
+            body = a.read(info)
+            if info.filename == "word/document.xml":
+                body = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            elif info.filename == "word/settings.xml":
+                s = parse(body)
+                for t in s.findall(W + "trackRevisions"):
+                    s.remove(t)
+                if track:  # its place in the schema is after these
+                    first = {W + t for t in ("writeProtection", "view", "zoom", "removePersonalInformation", "removeDateAndTime", "doNotDisplayPageBoundaries", "displayBackgroundShape", "printPostScriptOverText", "printFractionalCharacterWidth", "printFormsData", "embedTrueTypeFonts", "embedSystemFonts", "saveSubsetFonts", "saveFormsData", "mirrorMargins", "alignBordersAndEdges", "bordersDoNotSurroundHeader", "bordersDoNotSurroundFooter", "gutterAtTop", "hideSpellingErrors", "hideGrammaticalErrors", "activeWritingStyle", "proofState", "formsDesign", "attachedTemplate", "linkStyles", "stylePaneFormatFilter", "stylePaneSortMethod", "documentType", "mailMerge", "revisionView")}  # fmt: skip
+                    s.insert(sum(c.tag in first for c in s), etree.Element(W + "trackRevisions"))
+                body = etree.tostring(s, xml_declaration=True, encoding="UTF-8", standalone=True)
+            b.writestr(info, body, zipfile.ZIP_DEFLATED)
+    return out.getvalue()
+
+
+def redline(old, new, author="", label="Removed"):
+    """The new Word file with its differences from the old one as tracked changes."""
+    a, b = accept(parse(read(old))), accept(parse(read(new)))
+    red = Redline(author, label)
+    pa, pb = paragraphs(a), paragraphs(b)
+    same_lists = read(old, "word/numbering.xml") == read(new, "word/numbering.xml")
+    before, waiting = None, []
+    for i, j in pairs([text(p) for p in pa], [text(p) for p in pb]):
+        if j is None:
+            p = etree.Element(W + "p")
+            if (pr := pa[i].find(W + "pPr")) is not None:
+                p.append(copy.deepcopy(pr))
+                for t in ("sectPr", "rPr") + (() if same_lists else ("numPr",)):
+                    for x in p[0].findall(W + t):
+                        p[0].remove(x)
+            red.mark(p, "del")
+            if chars := atoms(pa[i]):
+                p.append(red.removed(chars))
+            if before is None:
+                waiting.append(p)
+            else:
+                before.addnext(p)
+                before = p
+            continue
+        p = pb[j]
+        for w in waiting:
+            p.addprevious(w)
+        waiting = []
+        if i is None:
+            red.mark(p, "ins")
+        red.change(pa[i] if i is not None else None, p)
+        before = p
+    return repack(new, b, True)
+
+
+def clean(data):
+    return repack(data, accept(parse(read(data))), False)
+
+
+def names(new):
+    """The next free version and its marked copy: `plan-v16.docx` gives `plan-v17.docx` and `plan-v17-changes.docx`."""
+    m = re.search(r"(?i)(.*v)(\d+)$", new.stem)
+    head, n = (m[1], int(m[2])) if m else (new.stem + "-v", 1)
+    while True:
+        n += 1
+        target, marked = (new.with_name(f"{head}{n}{x}.docx") for x in ("", "-changes"))
+        if not target.exists() and (not marked.exists() or marked.stat().st_mtime > new.stat().st_mtime):
+            return target, marked
+
+
+def put(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".docdiff-", delete=False) as f:
+        f.write(data)
+    os.chmod(f.name, 0o644)
+    os.replace(f.name, path)
+
+
+def say(message):
+    print(message, flush=True)
+    subprocess.run(["notify-send", "-a", "docdiff", "Document compare", message], check=False)
+
+
+def office(*files):
+    """ONLYOFFICE with its own settings: one window per file, and no network."""
+    home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "docdiff"
+    settings = home / "config/onlyoffice/DesktopEditors.conf"
+    if not settings.exists():
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text("[General]\neditorWindowMode=true\ntitlebar=custom\n")
+    env = os.environ | {"XDG_DATA_HOME": str(home / "data"), "XDG_CONFIG_HOME": str(home / "config")}
+    return subprocess.Popen(["unshare", "--user", "--map-current-user", "--net", APP, *map(str, files)],
+                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+
+
+def pick(title):
+    got = subprocess.run(["zenity", "--file-selection", "--title", title, "--file-filter=*.docx"], capture_output=True, text=True)
+    return got.stdout.strip() or sys.exit(1)
+
+
+def main(old, new):
+    old, new = Path(old).resolve(), Path(new).resolve()
+    target, marked = names(new)
+    if not marked.exists():
+        put(marked, redline(old.read_bytes(), new.read_bytes(), os.environ.get("USER", ""), f"Only in {old.stem}"))
+    seen, wrote = marked.stat().st_mtime_ns, None
+    app = office(old, marked)
+    while True:
+        over = app.poll() is not None  # one last look after it closes
+        time.sleep(0 if over else 1)
+        try:
+            stamp = marked.stat().st_mtime_ns
+            data = clean(marked.read_bytes()) if stamp != seen else None
+        except (OSError, ValueError, KeyError, etree.XMLSyntaxError):
+            data = None  # still being written
+        if data is None:
+            if over:
+                return
+            continue
+        seen = stamp
+        if target.exists() and hashlib.sha256(target.read_bytes()).digest() != wrote:
+            say(f"{target.name} was changed by something else, so it was left alone")
+            continue
+        put(target, data)
+        wrote = hashlib.sha256(data).digest()
+        say(f"Saved {target.name}")
+
+
+def selftest():
+    def doc(*body):
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w") as z:
+            z.writestr("word/document.xml", f'<w:document xmlns:w="{W[1:-1]}"><w:body>{"".join(body)}</w:body></w:document>')
+        return raw.getvalue()
+
+    def p(*runs):
+        return "<w:p>" + "".join(f'<w:r><w:rPr>{"<w:b/>" * (r[0] == "*")}</w:rPr><w:t xml:space="preserve">{r.lstrip("*")}</w:t></w:r>' for r in runs) + "</w:p>"
+
+    old = doc(p("The plan has ", "*fourteen", " repeats for each test."), p("This one goes away."), p("Same line"), p("Last words here"))
+    new = doc(p("New first paragraph"), p("The plan has ", "*ten good", " repeats for every test."), p("Same line"), p("Last few words here"), p("End").replace("<w:r>", "<w:hyperlink><w:r>").replace("</w:r>", "</w:r></w:hyperlink>"))
+    check(old, new)
+    check(new, old)
+    check(old, old)
+    print("ok")
+
+
+def check(old, new):
+    """Accepting every mark must give the new text, rejecting every mark the old text."""
+    lines = lambda root: [text(p) for p in paragraphs(root)]
+    marked = redline(old, new)
+    want = accept(parse(read(new)))
+    got = accept(parse(read(marked)))
+    assert lines(got) == lines(want), "accepted text differs"
+    swap = read(marked)
+    for a, b in ((b"w:ins ", b"w:TMP "), (b"w:ins>", b"w:TMP>"), (b"w:del ", b"w:ins "), (b"w:del>", b"w:ins>"), (b"w:TMP", b"w:del"), (b"w:delText", b"w:t")):
+        swap = swap.replace(a, b)
+    was = [x for x in lines(accept(parse(read(old))))]
+    assert lines(accept(parse(swap))) == was, "rejected text differs"
+    look = lambda root: [(c, etree.tostring(r) if (r := n.getparent().find(W + "rPr")) is not None else b"") for q in paragraphs(root) for c, n in atoms(q)]
+    assert look(got) == look(want), "formatting differs"
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+    elif len(sys.argv) == 4 and sys.argv[1] == "--check":
+        check(*(Path(x).read_bytes() for x in sys.argv[2:]))
+        print("ok")
+    elif len(sys.argv) in (1, 3):
+        try:
+            main(*sys.argv[1:] or (pick("Old document"), pick("New document")))
+        except (OSError, ValueError, KeyError, etree.XMLSyntaxError) as e:
+            sys.exit(f"docdiff: {e}")
+    else:
+        sys.exit("usage: docdiff [OLD.docx NEW.docx]")
